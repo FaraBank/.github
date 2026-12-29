@@ -1,0 +1,140 @@
+name: Update Open PRs
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-open-prs
+  cancel-in-progress: false
+
+jobs:
+  update-open-prs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch open pull requests and update README
+        env:
+          GH_TOKEN: ${{ secrets.FAB__REPOS_RO_FG_PAT }}
+          PRS_JSON_PATH: ${{ runner.temp }}/open-prs.json
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::FAB__REPOS_RO_FG_PAT secret is not set or empty."
+            exit 1
+          fi
+
+          gh search prs \
+            --owner "FaraBank" \
+            --state open \
+            --json repository,number,title,author,url \
+            --limit 100 \
+            > "${PRS_JSON_PATH}"
+
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+          from typing import Optional
+
+          START_MARKER = "<!-- OPEN_PRS:START -->"
+          END_MARKER = "<!-- OPEN_PRS:END -->"
+          README_PATH = pathlib.Path("profile/README.md")
+          PRS_JSON_PATH = pathlib.Path(os.environ["PRS_JSON_PATH"])
+
+
+          def escape_md_cell(text: str) -> str:
+              collapsed = re.sub(r"\s+", " ", text).strip()
+              return (
+                  collapsed.replace("\\", "\\\\")
+                  .replace("|", "\\|")
+                  .replace("[", "\\[")
+                  .replace("]", "\\]")
+              )
+
+
+          def format_author(author: Optional[dict]) -> str:
+              if not author or not author.get("login"):
+                  return "ghost"
+              login = author["login"]
+              if author.get("is_bot") or login.endswith("[bot]"):
+                  return f"`{login}`"
+              return f"[@{login}](https://github.com/{login})"
+
+
+          prs = json.loads(PRS_JSON_PATH.read_text(encoding="utf-8"))
+          prs.sort(
+              key=lambda pr: (
+                  ((pr.get("repository") or {}).get("nameWithOwner") or "").lower(),
+                  int(pr.get("number") or 0),
+              )
+          )
+
+          timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+              "%Y-%m-%d %H:%M UTC"
+          )
+
+          lines: list[str] = []
+          if prs:
+              lines.append("| Repository | PR | Author |")
+              lines.append("| --- | --- | --- |")
+              for pr in prs:
+                  repo_name = (pr.get("repository") or {}).get("nameWithOwner") or ""
+                  repo_cell = (
+                      f"[{repo_name}](https://github.com/{repo_name})"
+                      if repo_name
+                      else "-"
+                  )
+                  number = pr.get("number")
+                  title = escape_md_cell(str(pr.get("title") or ""))
+                  url = pr.get("url") or ""
+                  pr_cell = f"[#{number} {title}]({url})" if url else f"#{number} {title}"
+                  author_cell = format_author(pr.get("author"))
+                  lines.append(f"| {repo_cell} | {pr_cell} | {author_cell} |")
+              if len(prs) >= 100:
+                  lines.append("")
+                  lines.append("_Showing the first 100 open pull requests._")
+          else:
+              lines.append("_No open pull requests across FaraBank._")
+
+          lines.append("")
+          lines.append(f"_Last updated: {timestamp}_")
+
+          section = f"{START_MARKER}\n" + "\n".join(lines) + f"\n{END_MARKER}"
+
+          content = README_PATH.read_text(encoding="utf-8")
+          start_idx = content.find(START_MARKER)
+          end_idx = content.find(END_MARKER)
+          if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+              print(
+                  f"Error: {README_PATH} must contain {START_MARKER} followed by {END_MARKER}.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          updated = content[:start_idx] + section + content[end_idx + len(END_MARKER):]
+          README_PATH.write_text(updated, encoding="utf-8")
+          PY
+
+      - name: Commit and push changes
+        run: |
+          if git diff --quiet -- profile/README.md; then
+            echo "No changes to profile/README.md."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add profile/README.md
+          git commit -m "chore: update open PRs in profile README"
+          git push
